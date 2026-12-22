@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::reasoning::partial_tag_overlap;
-use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex};
+use super::tool_schema::{ToolParamSchemaIndex, format_xml_param_value};
 use super::tools::{ToolDelta, make_tool_call_id};
 
 const ATEM_OPEN: &str = "<atem:function_calls>";
@@ -355,10 +355,13 @@ fn parse_atem_params(
             continue;
         };
         let hint = schemas.map(|s| s.param_hint(tool_name, &pname));
+        // Share the schema-aware formatter so FlexibleString keeps raw text instead of
+        // parsing "10.10" as the number 10.1, and an explicit null stays null.
         let val = match hint {
-            Some(ParamTypeHint::String) => Value::String(val_raw.to_string()),
-            _ => match serde_json::from_str::<Value>(val_raw.trim()) {
-                Ok(v) if !matches!(v, Value::String(_)) => v,
+            Some(hint) => serde_json::from_str::<Value>(&format_xml_param_value(val_raw, hint))
+                .unwrap_or_else(|_| Value::String(val_raw.to_string())),
+            None => match serde_json::from_str::<Value>(val_raw.trim()) {
+                Ok(v) => v,
                 _ => Value::String(val_raw.to_string()),
             },
         };
@@ -370,7 +373,12 @@ fn parse_atem_params(
 #[cfg(test)]
 mod tests {
     use super::{MuseGlimmerAtemStreamParser, ToolDelta};
-    use crate::parsers::{OutputStreamParser, ParserFamily, collect_parsed_events, parse_complete};
+    use crate::parsers::{
+        OutputStreamParser, ParserFamily, collect_parsed_events, parse_complete,
+        parse_complete_with_finish_and_tools, tool_schema::ToolParamSchemaIndex,
+    };
+    use onecat_engine::FinishReason;
+    use serde_json::{Value, json};
 
     #[test]
     fn parses_harmony_reasoning_user_and_atem_tool_streaming_parity() {
@@ -467,5 +475,54 @@ mod tests {
         let parsed = parse_complete(ParserFamily::MuseGlimmer, raw, false, true, false);
         assert!(parsed.reasoning.is_none());
         assert_eq!(parsed.content, "Hello world!");
+    }
+
+    /// `anyOf: [string, null]` is a FlexibleString, so the unquoted text must stay a string:
+    /// parsing it as a number turned the version "10.10" into 10.1.
+    #[test]
+    fn atem_flexible_string_keeps_unquoted_text_and_explicit_null() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search_docs",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "version": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+                    },
+                    "required": ["query"]
+                }
+            }
+        })];
+        let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        assert!(schemas.is_some(), "fixture must produce a schema index");
+
+        let call = |param: &str| {
+            let raw = format!(
+                " to=search_docs<|message|><atem:function_calls>\n\
+                 <atem:invoke name=\"search_docs\">\n\
+                 <atem:parameter name=\"query\">VRA ports</atem:parameter>\n\
+                 <atem:parameter name=\"version\">{param}</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls><|eot|>"
+            );
+            let parsed = parse_complete_with_finish_and_tools(
+                ParserFamily::MuseGlimmer,
+                &raw,
+                false,
+                false,
+                true,
+                FinishReason::Stop,
+                schemas.clone(),
+            );
+            assert_eq!(parsed.tool_calls.len(), 1);
+            let args: Value =
+                serde_json::from_str(&parsed.tool_calls[0].arguments).expect("arguments JSON");
+            args
+        };
+
+        assert_eq!(call("10.10")["version"], json!("10.10"));
+        assert_eq!(call("10.10")["query"], json!("VRA ports"));
+        assert_eq!(call("null")["version"], Value::Null);
     }
 }
